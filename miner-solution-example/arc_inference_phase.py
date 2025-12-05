@@ -68,9 +68,23 @@ def run_inference_phase(input_dir: Path, output_dir: Path) -> None:
                     test_input=problem["test_input"],
                 )
 
+                # Validate output before saving
+                if not predicted_output:
+                    print(f"    ✗ Problem {i}: Solver returned None")
+                    continue
+
+                if not isinstance(predicted_output, list) or not predicted_output:
+                    print(f"    ✗ Problem {i}: Invalid output format")
+                    continue
+
+                # Ensure output is valid
+                if not all(isinstance(row, list) for row in predicted_output):
+                    print(f"    ✗ Problem {i}: Output not a 2D grid")
+                    continue
+
                 print(
                     f"    - Predicted output shape: {len(predicted_output)}"
-                    f"x{len(predicted_output[0])}"
+                    f"x{len(predicted_output[0]) if predicted_output else 0}"
                 )
                 print("    ✓ Solved successfully")
 
@@ -85,8 +99,15 @@ def run_inference_phase(input_dir: Path, output_dir: Path) -> None:
             except Exception as e:
                 print(f"    ✗ Error solving problem {i}: {e}")
                 import traceback
-
                 traceback.print_exc()
+                
+                # Still add entry with None output to track failures
+                predictions.append({
+                    "problem_index": i,
+                    "task_hash": problem.get("task_hash"),
+                    "predicted_output": None,
+                    "metadata": problem.get("metadata", {}),
+                })
 
         print(f"\n[4/4] Saving predictions to {output_dir}..")
         results = {

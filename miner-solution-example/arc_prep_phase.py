@@ -28,6 +28,10 @@ from huggingface_hub import snapshot_download
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 from arc_solver_llm import model_name
+import os
+
+# Allow override via environment variable for better models
+MODEL_NAME = os.getenv("VLLM_MODEL", model_name)
 
 
 @retry(
@@ -55,9 +59,11 @@ def run_prep_phase(cache_dir = Path("/app/models")) -> None:
     print("=" * 60)
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    local_dir = cache_dir / model_name.replace("/", "--")
+    # Use MODEL_NAME which can be overridden via environment
+    model_to_download = MODEL_NAME
+    local_dir = cache_dir / model_to_download.replace("/", "--")
     
-    print(f"\n[1/4] Default example model to download: {model_name}")
+    print(f"\n[1/4] Model to download: {model_to_download}")
     print(f"[2/4] Using cache directory: {cache_dir}")
     print(f"[3/4] Target local directory: {local_dir}")
 
@@ -82,7 +88,7 @@ def run_prep_phase(cache_dir = Path("/app/models")) -> None:
         local_dir.mkdir(parents=True, exist_ok=True)
 
         downloaded_path = download_model_with_retry(
-            repo_id=model_name,
+            repo_id=model_to_download,
             cache_dir=str(cache_dir),
             local_dir=str(local_dir)
         )
@@ -94,7 +100,7 @@ def run_prep_phase(cache_dir = Path("/app/models")) -> None:
 
         prep_results = {
             "phase": "prep",
-            "model": model_name,
+            "model": model_to_download,
             "status": "success",
             "message": f"Model downloaded to {downloaded_path}",
             "cache_dir": str(cache_dir),
@@ -107,7 +113,7 @@ def run_prep_phase(cache_dir = Path("/app/models")) -> None:
         
         prep_results = {
             "phase": "prep",
-            "model": model_name,
+            "model": model_to_download,
             "status": "failed",
             "message": str(e),
         }

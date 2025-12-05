@@ -121,6 +121,7 @@ class ARCSolver:
     ) -> List[List[int]]:
         """
         Learn from training examples and apply to test input
+        Uses ensemble of methods: LLM, transformation chain detection, and heuristics
 
         Args:
             train_examples: List of dicts with 'input' and 'output' grids.
@@ -129,100 +130,188 @@ class ARCSolver:
         Returns:
             A 2D grid (list of lists) of ints in [0, 9].
         """
-        # Try vLLM first if available
+        predictions = []
+
+        # Method 1: Enhanced vLLM with multiple attempts
         if self.vllm_available and self.vllm_client and self.vllm_model_name:
             try:
-                result = self._solve_with_vllm(train_examples, test_input)
+                result = self._solve_with_vllm_enhanced(train_examples, test_input)
                 if result and self._is_valid_output(result):
-                    print("    ✓ Solved using vLLM")
-                    return result
-                else:
-                    print("    ⚠ vLLM returned invalid output, falling back to rules")
+                    predictions.append(('llm', result))
+                    print("    ✓ LLM prediction generated")
             except Exception as e:
-                print(f"    ⚠ vLLM solve failed: {e}, falling back to rules")
+                print(f"    ⚠ vLLM solve failed: {e}")
 
-        # fallback: simple rule-based solver
-        transformation = self._identify_transformation(train_examples)
+        # Method 2: Transformation chain detection (critical for ARC-AGI-2)
+        try:
+            result = self._solve_with_chain_detection(train_examples, test_input)
+            if result and self._is_valid_output(result):
+                predictions.append(('chain', result))
+                print("    ✓ Chain detection prediction generated")
+        except Exception as e:
+            print(f"    ⚠ Chain detection failed: {e}")
 
-        if transformation and transformation.get("type"):
-            return self._apply_learned_transformation(test_input, transformation)
+        # Method 3: Enhanced rule-based solver
+        try:
+            transformation = self._identify_transformation(train_examples)
+            if transformation and transformation.get("type"):
+                result = self._apply_learned_transformation(test_input, transformation)
+                if result and self._is_valid_output(result):
+                    predictions.append(('rules', result))
+            else:
+                result = self._apply_strategy(test_input, train_examples)
+                if result and self._is_valid_output(result):
+                    predictions.append(('heuristics', result))
+        except Exception as e:
+            print(f"    ⚠ Rule-based solver failed: {e}")
 
-        return self._apply_strategy(test_input, train_examples)
+        # Ensemble voting: if multiple methods agree, use consensus
+        if len(predictions) >= 2:
+            for i, (method1, pred1) in enumerate(predictions):
+                for method2, pred2 in predictions[i+1:]:
+                    if pred1 == pred2:
+                        print(f"    ✓ Consensus: {method1} + {method2}")
+                        return pred1
+
+        # If no consensus, prefer LLM result, then chain detection, then others
+        for preferred_method in ['llm', 'chain', 'rules', 'heuristics']:
+            for method, pred in predictions:
+                if method == preferred_method:
+                    print(f"    ✓ Using {method} (no consensus)")
+                    return pred
+
+        # Fallback: return first valid prediction or identity
+        if predictions:
+            method, pred = predictions[0]
+            print(f"    ✓ Using {method} (fallback)")
+            return pred
+
+        # Last resort: identity transform
+        print("    ⚠ All methods failed, using identity")
+        return [row[:] for row in test_input]
 
     # ------------------------------------------------------------------
     # vLLM solving
     # ------------------------------------------------------------------
+
+    def _solve_with_vllm_enhanced(
+        self,
+        train_examples: List[Dict],
+        test_input: List[List[int]],
+    ) -> Optional[List[List[int]]]:
+        """Enhanced vLLM solving with multiple attempts and better prompting"""
+        prompt = self._create_arc_prompt_enhanced(train_examples, test_input)
+
+        # Try multiple times with different temperatures for better results
+        attempts = [
+            {"temperature": 0.0, "max_tokens": 2000},
+            {"temperature": 0.1, "max_tokens": 2000},
+        ]
+
+        for attempt_config in attempts:
+            try:
+                response = self.vllm_client.chat.completions.create(
+                    model=self.vllm_model_name,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are an expert at solving ARC (Abstraction and Reasoning Corpus) "
+                                "puzzles. ARC-AGI-2 problems use transformation chains. "
+                                "Think step by step: (1) Identify the base transformation pattern "
+                                "from input to output, (2) Identify any transformation chain applied "
+                                "to outputs, (3) Apply both sequentially to the test input. "
+                                "Return ONLY a valid JSON array representing the output grid."
+                            ),
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=attempt_config["temperature"],
+                    max_tokens=attempt_config["max_tokens"],
+                )
+
+                content = response.choices[0].message.content.strip()
+                output_grid = self._parse_llm_response(content)
+
+                if output_grid and self._is_valid_output(output_grid):
+                    return output_grid
+
+            except json.JSONDecodeError:
+                continue
+            except Exception as e:
+                print(f"    ⚠ LLM attempt failed: {e}")
+                continue
+
+        return None
 
     def _solve_with_vllm(
         self,
         train_examples: List[Dict],
         test_input: List[List[int]],
     ) -> Optional[List[List[int]]]:
-        """Use vLLM to solve the ARC problem"""
-        prompt = self._create_arc_prompt(train_examples, test_input)
+        """Legacy method - redirects to enhanced version"""
+        return self._solve_with_vllm_enhanced(train_examples, test_input)
+
+    def _parse_llm_response(self, content: str) -> Optional[List[List[int]]]:
+        """Parse LLM response to extract grid"""
+        # Extract JSON from markdown code blocks if present
+        if "```json" in content:
+            content = content.split("```json")[1].split("```")[0].strip()
+        elif "```" in content:
+            content = content.split("```")[1].split("```")[0].strip()
 
         try:
-            response = self.vllm_client.chat.completions.create(
-                model=self.vllm_model_name,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are an expert at solving ARC (Abstraction and Reasoning Corpus) "
-                            "puzzles. Analyze the pattern in the training examples and apply it "
-                            "to the test input. Return ONLY a valid JSON array representing "
-                            "the output grid."
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.1,
-                max_tokens=2000,
-            )
-
-            content = response.choices[0].message.content.strip()
-
-            # extract JSON from markdown code blocks if present
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
-
             output_grid = json.loads(content)
-
             if isinstance(output_grid, list) and all(isinstance(row, list) for row in output_grid):
                 return output_grid
-            else:
-                print(f"    ⚠ vLLM returned non-grid format: {type(output_grid)}")
-                return None
+        except:
+            pass
 
-        except json.JSONDecodeError as e:
-            print(f"    ⚠ Failed to parse vLLM response as JSON: {e}")
-            return None
-        except Exception as e:
-            print(f"    ⚠ vLLM API call failed: {e}")
-            return None
+        return None
+
+    def _create_arc_prompt_enhanced(
+        self,
+        train_examples: List[Dict],
+        test_input: List[List[int]],
+    ) -> str:
+        """Create enhanced prompt with chain-of-thought reasoning for ARC-AGI-2"""
+        prompt = """Solve this ARC-AGI-2 puzzle. These problems use transformation chains.
+
+STEP 1: Analyze Base Transformation
+Look at each training example's input → output transformation.
+Identify the core pattern/rule that transforms input to output.
+
+STEP 2: Identify Transformation Chain
+Compare the training outputs - do they share a common transformation?
+Common chains include: rotations (180°, 270°), flips (horizontal, vertical, diagonal),
+color swaps, gravity effects (down, up, left, right), scaling (zoom 2x, downsample 2x).
+
+STEP 3: Apply to Test Input
+First apply the base transformation from Step 1, then apply the transformation chain from Step 2.
+
+Training Examples:
+"""
+        for i, example in enumerate(train_examples, 1):
+            prompt += f"\nExample {i}:\n"
+            prompt += f"Input:\n{self._grid_to_string(example['input'])}\n"
+            prompt += f"Output:\n{self._grid_to_string(example['output'])}\n"
+
+        prompt += f"\nTest Input:\n{self._grid_to_string(test_input)}\n"
+        prompt += "\nReturn ONLY the final output grid as a JSON array. No explanation."
+
+        return prompt
 
     def _create_arc_prompt(
         self,
         train_examples: List[Dict],
         test_input: List[List[int]],
     ) -> str:
-        """Create a text prompt describing the ARC problem"""
-        parts: List[str] = ["Solve this ARC puzzle by finding the pattern in the training examples.\n\n"]
+        """Legacy method - redirects to enhanced version"""
+        return self._create_arc_prompt_enhanced(train_examples, test_input)
 
-        parts.append("Training Examples:\n")
-        for i, example in enumerate(train_examples, 1):
-            parts.append(f"\nExample {i}:")
-            parts.append(f"Input:\n{json.dumps(example['input'])}")
-            parts.append(f"Output:\n{json.dumps(example['output'])}\n")
-
-        parts.append("\nNow apply the pattern to this test input:")
-        parts.append(f"Test Input:\n{json.dumps(test_input)}\n")
-
-        parts.append("\nReturn ONLY the output grid as a JSON array. Do not include any explanation.")
-
-        return "\n".join(parts)
+    def _grid_to_string(self, grid: List[List[int]]) -> str:
+        """Convert grid to visual string representation"""
+        return "\n".join(" ".join(str(v) for v in row) for row in grid)
 
     # ------------------------------------------------------------------
     # Heuristic / rule-based methods
@@ -488,3 +577,242 @@ class ARCSolver:
                         result[i][w - 1 - j] = result[i][j]
 
         return result
+
+    # ------------------------------------------------------------------
+    # Transformation Chain Detection (Critical for ARC-AGI-2)
+    # ------------------------------------------------------------------
+
+    def _solve_with_chain_detection(
+        self,
+        train_examples: List[Dict],
+        test_input: List[List[int]],
+    ) -> Optional[List[List[int]]]:
+        """Solve by detecting and applying transformation chain"""
+        if len(train_examples) < 1:
+            return None
+
+        # Detect transformation chain applied to outputs
+        chain = self._detect_transformation_chain(train_examples)
+        if not chain:
+            return None
+
+        # Solve base transformation (input → output before chain)
+        base_output = self._solve_base_transformation(train_examples, test_input)
+        if not base_output:
+            return None
+
+        # Apply transformation chain
+        result = self._apply_transformation_chain(base_output, chain)
+        return result if self._is_valid_output(result) else None
+
+    def _detect_transformation_chain(
+        self,
+        train_examples: List[Dict]
+    ) -> List[Dict]:
+        """Detect transformation chain applied to outputs"""
+        if len(train_examples) < 2:
+            return []
+
+        chain = []
+
+        # Check for rotations on outputs
+        if self._all_rotated_180_outputs(train_examples):
+            chain.append({'name': 'rotate_180', 'params': None})
+        elif self._all_rotated_270_outputs(train_examples):
+            chain.append({'name': 'rotate_270', 'params': None})
+
+        # Check for transpose
+        if self._all_transposed_outputs(train_examples):
+            chain.append({'name': 'transpose', 'params': None})
+
+        # Check for flips
+        if self._all_flipped_horizontal_outputs(train_examples):
+            chain.append({'name': 'flip_horizontal', 'params': None})
+        elif self._all_flipped_vertical_outputs(train_examples):
+            chain.append({'name': 'flip_vertical', 'params': None})
+
+        # Check for color swaps
+        color_map = self._detect_output_color_mapping(train_examples)
+        if color_map:
+            chain.append({'name': 'swap_colors', 'params': color_map})
+
+        return chain
+
+    def _solve_base_transformation(
+        self,
+        train_examples: List[Dict],
+        test_input: List[List[int]],
+    ) -> Optional[List[List[int]]]:
+        """Solve the base transformation (before chain)"""
+        # Try to reverse-engineer: if we know the chain, try to reverse it
+        # For now, use simple pattern matching
+        if len(train_examples) == 1:
+            ex = train_examples[0]
+            # Try simple transformations
+            if ex['input'] == ex['output']:
+                return test_input
+            # Try to find mapping
+            return self._apply_simple_mapping(ex, test_input)
+
+        # Multiple examples: find common pattern
+        return self._find_common_pattern(train_examples, test_input)
+
+    def _apply_transformation_chain(
+        self,
+        grid: List[List[int]],
+        chain: List[Dict]
+    ) -> List[List[int]]:
+        """Apply transformation chain to grid"""
+        result = grid
+        for transform in chain:
+            result = self._apply_single_transform(
+                result,
+                transform['name'],
+                transform.get('params')
+            )
+        return result
+
+    def _apply_single_transform(
+        self,
+        grid: List[List[int]],
+        name: str,
+        params: Optional[Dict]
+    ) -> List[List[int]]:
+        """Apply a single transformation"""
+        if name == 'rotate_180':
+            return self._rotate_180(grid)
+        elif name == 'rotate_270':
+            return self._rotate_270(grid)
+        elif name == 'transpose':
+            return self._transpose(grid)
+        elif name == 'flip_horizontal':
+            return self._flip_horizontal(grid)
+        elif name == 'flip_vertical':
+            return self._flip_vertical(grid)
+        elif name == 'swap_colors' and params:
+            return self._swap_colors(grid, params)
+        else:
+            return grid
+
+    def _rotate_180(self, grid: List[List[int]]) -> List[List[int]]:
+        """Rotate 180 degrees"""
+        return [row[::-1] for row in grid[::-1]]
+
+    def _rotate_270(self, grid: List[List[int]]) -> List[List[int]]:
+        """Rotate 270 degrees clockwise"""
+        h, w = len(grid), len(grid[0])
+        rotated = [[0] * h for _ in range(w)]
+        for i in range(h):
+            for j in range(w):
+                rotated[w - 1 - j][i] = grid[i][j]
+        return rotated
+
+    def _transpose(self, grid: List[List[int]]) -> List[List[int]]:
+        """Transpose grid"""
+        return [list(row) for row in zip(*grid)]
+
+    def _flip_vertical(self, grid: List[List[int]]) -> List[List[int]]:
+        """Flip vertically"""
+        return grid[::-1]
+
+    def _swap_colors(self, grid: List[List[int]], color_map: Dict[int, int]) -> List[List[int]]:
+        """Swap colors according to mapping"""
+        return [[color_map.get(v, v) for v in row] for row in grid]
+
+    def _all_rotated_180_outputs(self, examples: List[Dict]) -> bool:
+        """Check if all outputs are 180° rotated relative to a common base"""
+        if len(examples) < 2:
+            return False
+        # Simplified check - compare output patterns
+        first_output = examples[0]['output']
+        rotated = self._rotate_180(first_output)
+        return all(ex['output'] == rotated for ex in examples[1:])
+
+    def _all_rotated_270_outputs(self, examples: List[Dict]) -> bool:
+        """Check if all outputs are 270° rotated"""
+        if len(examples) < 2:
+            return False
+        first_output = examples[0]['output']
+        rotated = self._rotate_270(first_output)
+        return all(ex['output'] == rotated for ex in examples[1:])
+
+    def _all_transposed_outputs(self, examples: List[Dict]) -> bool:
+        """Check if all outputs are transposed"""
+        if len(examples) < 2:
+            return False
+        first_output = examples[0]['output']
+        transposed = self._transpose(first_output)
+        return all(ex['output'] == transposed for ex in examples[1:])
+
+    def _all_flipped_horizontal_outputs(self, examples: List[Dict]) -> bool:
+        """Check if all outputs are horizontally flipped"""
+        if len(examples) < 2:
+            return False
+        first_output = examples[0]['output']
+        flipped = self._flip_horizontal(first_output)
+        return all(ex['output'] == flipped for ex in examples[1:])
+
+    def _all_flipped_vertical_outputs(self, examples: List[Dict]) -> bool:
+        """Check if all outputs are vertically flipped"""
+        if len(examples) < 2:
+            return False
+        first_output = examples[0]['output']
+        flipped = self._flip_vertical(first_output)
+        return all(ex['output'] == flipped for ex in examples[1:])
+
+    def _detect_output_color_mapping(self, examples: List[Dict]) -> Optional[Dict[int, int]]:
+        """Detect color mapping from outputs"""
+        if len(examples) < 2:
+            return None
+        # Compare outputs to find consistent color swaps
+        color_map = {}
+        for i in range(len(examples) - 1):
+            out1 = [v for row in examples[i]['output'] for v in row]
+            out2 = [v for row in examples[i+1]['output'] for v in row]
+            if len(out1) == len(out2):
+                for v1, v2 in zip(out1, out2):
+                    if v1 != v2:
+                        if v1 in color_map and color_map[v1] != v2:
+                            return None  # Inconsistent
+                        color_map[v1] = v2
+        return color_map if color_map else None
+
+    def _apply_simple_mapping(self, example: Dict, test_input: List[List[int]]) -> Optional[List[List[int]]]:
+        """Apply simple mapping from example"""
+        # Try identity first
+        if example['input'] == example['output']:
+            return test_input
+        # Try rotation
+        if self._is_rotated(example['input'], example['output']):
+            return self._rotate_90(test_input)
+        # Try flip
+        if self._is_flipped(example['input'], example['output']):
+            return self._flip_horizontal(test_input)
+        return None
+
+    def _find_common_pattern(self, examples: List[Dict], test_input: List[List[int]]) -> Optional[List[List[int]]]:
+        """Find common pattern across examples"""
+        # Simplified: try to find if all examples share a transformation
+        if len(examples) < 2:
+            return None
+
+        # Check if all have same transformation type
+        transformations = []
+        for ex in examples:
+            if ex['input'] == ex['output']:
+                transformations.append('identity')
+            elif self._is_rotated(ex['input'], ex['output']):
+                transformations.append('rotate')
+            elif self._is_flipped(ex['input'], ex['output']):
+                transformations.append('flip')
+
+        if len(set(transformations)) == 1:
+            transform_type = transformations[0]
+            if transform_type == 'identity':
+                return test_input
+            elif transform_type == 'rotate':
+                return self._rotate_90(test_input)
+            elif transform_type == 'flip':
+                return self._flip_horizontal(test_input)
+
+        return None
